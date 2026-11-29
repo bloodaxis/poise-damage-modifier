@@ -23,3 +23,11 @@ Small refactor
 Release asset: `poise-damage-modifier-2.1.zip`.
 ZIP SHA-256: `f94c17a8e6cc38cfe6f1716c3e60855e883367a107e234e767cc68345581f6f5`.
 DLL SHA-256: `1e83adf17cb63d92f44765ea7df75ef690188050b6a8525aa4bfcc9479da65ea`.
+
+## v2.2
+
+Updates and refactor.
+
+Release asset: `poise-damage-modifier-2.2.zip`.
+ZIP SHA-256: `44fa6da09d737ea4c962ae087150f39ba4b0cf48fd89df0f16da951cb6a097f0`.
+DLL SHA-256: `f233b373f072fd9f7a917471b149412a6ad43fcb5e6206dad3da6352772c47b5`.

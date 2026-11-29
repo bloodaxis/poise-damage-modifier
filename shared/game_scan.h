@@ -335,6 +335,119 @@ inline bool world_chr_from(uintptr_t site,WorldChr& out) {
     out.player_offset=uint32_t(offset);
     return out.global!=0;
 }
+// The local player's ChrIns, or 0. Plain loads: for engine callbacks, where
+// WorldChrMan is live (no checked read per call).
+inline uintptr_t local_player(const WorldChr& w) {
+    if (!w.global) return 0;
+    uintptr_t world=0,player=0;
+    std::memcpy(&world,reinterpret_cast<const void*>(w.global),sizeof(world));
+    if (world) std::memcpy(&player,reinterpret_cast<const void*>(world+w.player_offset),sizeof(player));
+    return player;
+}
+
+// ---- Fallbacks for builds whose code differs slightly (older or regional
+// executables). Each still requires a unique, validated result.
+
+// One way to find a site: a pattern and the site's offset from its match.
+struct Alternative { const char* pattern; ptrdiff_t offset=0; };
+
+// Tries the alternatives in order and returns the first site that passes
+// check (bool(uintptr_t)). All are scanned in one pass; an alternative that
+// matches several times is accepted when exactly one of its matches passes.
+// which receives the index of the alternative used, or -1.
+template<class Check>
+uintptr_t first_valid(const Module& m,const Alternative* alternatives,size_t n,Check check,int* which=nullptr) {
+    if (which) *which=-1;
+    if (!m.base || !n || n>64) return 0;
+    Request requests[64];
+    for (size_t i=0;i<n;++i) requests[i]=Request{alternatives[i].pattern};
+    scan(m,requests,n);
+    for (size_t i=0;i<n;++i) {
+        if (!requests[i].result) continue;
+        const uintptr_t site=requests[i].result+alternatives[i].offset;
+        if (check(site)) { if (which) *which=int(i); return site; }
+    }
+    for (size_t i=0;i<n;++i) {
+        if (requests[i].count<2) continue;
+        uintptr_t found=0; unsigned passing=0;
+        for_each_match(m,alternatives[i].pattern,[&](uintptr_t match){
+            const uintptr_t site=match+alternatives[i].offset;
+            if (passing<2 && check(site)) { found=site; ++passing; }
+        });
+        if (passing==1) { if (which) *which=int(i); return found; }
+    }
+    return 0;
+}
+
+// True for common MSVC x64 function entries: mov rax,rsp; mov [rsp+x],reg;
+// push reg (40 5x / 41 5x / 5x); sub rsp; mov r11,rsp.
+inline bool plausible_entry(uintptr_t p) {
+    if (!readable(p,4)) return false;
+    auto b=reinterpret_cast<const unsigned char*>(p);
+    if (b[0]==0x48 && b[1]==0x8b && b[2]==0xc4) return true;
+    if (b[0]==0x4c && b[1]==0x8b && b[2]==0xdc) return true;
+    if ((b[0]==0x48||b[0]==0x4c) && b[1]==0x89 && (b[2]&0xc7)==0x44 && b[3]==0x24) return true;
+    if ((b[0]==0x40||b[0]==0x41) && b[1]>=0x50 && b[1]<=0x57) return true;
+    if (b[0]>=0x50 && b[0]<=0x57) return true;
+    if (b[0]==0x48 && (b[1]==0x83||b[1]==0x81) && b[2]==0xec) return true;
+    return false;
+}
+
+// Calls f(call_site,target) for every E8 call or E9 jump in the executable
+// sections whose target lies in [low,high). One pass.
+template<class F> void for_each_branch_into(const Module& m,uintptr_t low,uintptr_t high,F f) {
+    if (!m.base || low>=high) return;
+    for_each_section(m,IMAGE_SCN_MEM_EXECUTE,0,[&](uintptr_t begin,size_t size){
+        if (size<5) return;
+        auto data=reinterpret_cast<const unsigned char*>(begin);
+        for (size_t o=0;o+5<=size;++o) {
+            if (data[o]!=0xe8 && data[o]!=0xe9) continue;
+            int32_t rel; std::memcpy(&rel,data+o+1,4);
+            const uintptr_t target=begin+o+5+intptr_t(rel);
+            if (target>=low && target<high) f(begin+o,target);
+        }
+    });
+}
+
+// Entry of the function that contains inner, a match a short distance after
+// the entry: the one branch target in [inner-before,inner] that looks like a
+// function entry. Code without padding or unwind data between functions can
+// still be resolved this way, because the function has a caller.
+inline uintptr_t called_entry_before(const Module& m,uintptr_t inner,size_t before) {
+    if (!inner || inner<m.base+before) return 0;
+    uintptr_t entry=0; bool ambiguous=false;
+    for_each_branch_into(m,inner-before,inner+1,[&](uintptr_t,uintptr_t target){
+        if (target==entry || !plausible_entry(target)) return;
+        if (entry) ambiguous=true; else entry=target;
+    });
+    return ambiguous?0:entry;
+}
+
+// Value shared by the matches of a pattern: extract(match,value) returns
+// false for a match it rejects. Succeeds when at least minimum matches give
+// a value and all of them give the same one.
+template<class T,class F> bool agreed_value(const Module& m,const char* pattern,unsigned minimum,F extract,T& out) {
+    unsigned votes=0; bool conflict=false; T first{};
+    for_each_match(m,pattern,[&](uintptr_t match){
+        T value{};
+        if (!extract(match,value)) return;
+        if (!votes++) first=value; else if (!(value==first)) conflict=true;
+    });
+    if (conflict || votes<minimum || !votes) return false;
+    out=first; return true;
+}
+
+// WorldChrMan from every "mov rax,[rip+WorldChrMan]; test rax,rax; je;
+// cmp [rax+player],reg" (or cmp reg,[rax+player]) site; all must agree.
+inline bool operator==(const WorldChr& a,const WorldChr& b) { return a.global==b.global && a.player_offset==b.player_offset; }
+inline bool world_chr_agreed(const Module& m,WorldChr& out) {
+    return agreed_value(m,"48 8b 05 ?? ?? ?? ?? 48 85 c0 74 ?? 48 ?? ?? ?? ?? ?? ??",2,
+        [](uintptr_t site,WorldChr& value){
+            auto b=reinterpret_cast<const unsigned char*>(site);
+            if ((b[13]!=0x39 && b[13]!=0x3b) || (b[14]&0xc7)!=0x80) return false;
+            return world_chr_from(site,value);
+        },out);
+}
 
 // SoloParamRepository global:
 //   mov rcx,[rip+repo]; test rcx,rcx; je; xor r8d,r8d; mov edx,0x90
@@ -342,5 +455,7 @@ inline const char* param_repository_pattern() {
     return "48 8b 0d ?? ?? ?? ?? 48 85 c9 0f 84 ?? ?? ?? ?? 45 33 c0 ba 90 00 00 00";
 }
 inline uintptr_t param_repository_from(uintptr_t site) { return site?relative(site+3,site+7):0; }
+// The SoloParamRepository global of the game, or 0 (missing or ambiguous).
+inline uintptr_t param_repository(const Module& m) { return param_repository_from(unique(m,param_repository_pattern())); }
 
 } // namespace game_scan

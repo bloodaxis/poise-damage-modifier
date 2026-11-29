@@ -13,12 +13,12 @@ import struct
 import sys
 
 EXPECTED = {
-    ".text": "db20ed958f7a35a5f3b4bc97a40c2c813ad9c84e9a7a123fa8f9eee344410c8b",
-    ".rdata": "71798e6c71a9b75dae68be6fb9f6f8ad6b310666cf79d18a0025e08f24420e83",
-    ".data": "35fd3557ecb474291f069e7f4a2d1a2e3a1c35089bca69ac166d6f0e587f6ec1",
-    ".pdata": "3e97da3d918d13f1552ca07c6a8242eb9c33ca0c1b0da5d8d0f844b915de2637",
+    ".text": "cd3ae28c06cfe8711cb5abf719100ae0c72c93019888f8df348d598959bc219c",
+    ".rdata": "989c92f10eb4e4730cae567b87db4ea3e13f7ba03c9aacfb2b3950dc430ecac5",
+    ".data": "6ceed32d6850cac37f80c84d7a5343f37579ea679e4d9e1988a57a31f21740bf",
+    ".pdata": "ad945a6a89e87fe8aa28bf31f41b29f00dd6e6c3d4b9b6d94dc65624afa6bf25",
     ".tls": "076a27c79e5ace2a3d47f9dd2e83e4ff6ea8872b3c2218f66c92b89b55f36560",
-    ".reloc": "12454207ce923fd395ca8fd6a8d2d025d910f21fd1b621c93cb4b777a2c61339",
+    ".reloc": "07def40e311a3001b5f658f921b862235a247b1420d4cd471c8fedd11acc177a",
 }
 
 

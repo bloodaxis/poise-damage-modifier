@@ -20,22 +20,19 @@ SRWLOCK rate_lock=SRWLOCK_INIT;
 uintptr_t rate_addresses[2]{};
 float configured_rate=1;
 
-mod::Log logger;
-void log(const char* message){logger.line("%s",message);}
+mod::StatusLog status;
+void report(const char* state,const char* detail){
+    status.set("Poise damage",state,mod::Text("Multiplier=%g",double(configured_rate)),"%s",detail);
+}
 using mod::read;
 bool write_rate(uintptr_t address,float value){
     // The caller has validated this address as saAttackPowerRate in one of the
     // two intended SpEffectParam rows.
     return mod::write(address,value);
 }
-bool resolve(const game_scan::Module& game){
-    param_repository=game_scan::param_repository_from(
-        game_scan::unique(game,game_scan::param_repository_pattern()));
-    return param_repository!=0;
-}
 bool supported_game(){
     game_scan::Module game;
-    return game_scan::open_game(game)&&resolve(game);
+    return game_scan::open_game(game)&&(param_repository=game_scan::param_repository(game))!=0;
 }
 // saAttackPowerRate of rows 100620/100621; both or neither.
 bool find_effect_rates(uintptr_t (&addresses)[2]){
@@ -64,72 +61,73 @@ int MMS_CALL apply_menu_rate(void*,double value){
     AcquireSRWLockExclusive(&rate_lock);
     uintptr_t addresses[2]{rate_addresses[0],rate_addresses[1]};
     if((!addresses[0]||!addresses[1])&&!find_effect_rates(addresses)){
-        ReleaseSRWLockExclusive(&rate_lock);log("Menu save failed: game data unavailable");return 0;
+        ReleaseSRWLockExclusive(&rate_lock);return 0;
     }
     float previous[2]{};
     float next=static_cast<float>(value);
     wchar_t text[64]{};swprintf(text,64,L"%.9g",value);
     if(!write_both(addresses,next,previous)){
-        ReleaseSRWLockExclusive(&rate_lock);log("Menu save failed: game data write rejected");return 0;
+        ReleaseSRWLockExclusive(&rate_lock);return 0;
     }
     if(!WritePrivateProfileStringW(L"PoiseDamage",L"Multiplier",text,ini_path)){
         write_rate(addresses[0],previous[0]);write_rate(addresses[1],previous[1]);
-        ReleaseSRWLockExclusive(&rate_lock);log("Menu save failed: INI write rejected");return 0;
+        ReleaseSRWLockExclusive(&rate_lock);return 0;
     }
     configured_rate=next;rate_addresses[0]=addresses[0];rate_addresses[1]=addresses[1];
     ReleaseSRWLockExclusive(&rate_lock);
-    log("Setting saved and applied");
+    report("ON","worked: SpEffect 100620/100621 poise damage rate set");
     return 1;
 }
 DWORD WINAPI connect_menu(void*){
+    status.set("Settings menu","ON","","waiting for Mod Settings Menu");
     mod::Menu menu;
-    if(!mod::wait_for_menu(menu)){log("Mod Settings absent; INI setting remains active");return 0;}
+    if(!mod::wait_for_menu(menu)){status.set("Settings menu","OFF","","not found; INI values used");return 0;}
     MMS_Setting setting{sizeof(MMS_Setting),"poise-damage-modifier","multiplier",
         L"Poise Damage",L"Multiplies the poise damage by this value.",
         0,100,1,configured_rate,apply_menu_rate,nullptr};
-    if(mod::register_setting(menu,setting))mod::set_mod_title(menu,"poise-damage-modifier",L"Poise Damage Modifier");
-    else log("Mod Settings registration failed");
+    if(mod::register_setting(menu,setting)){
+        mod::set_mod_title(menu,"poise-damage-modifier",L"Poise Damage Modifier");
+        status.set("Settings menu","ON","","worked: setting registered");
+    } else status.set("Settings menu","FAIL","","FAILED: registration rejected");
     return 0;
 }
 DWORD WINAPI apply_at_launch(void*){
-    for(unsigned attempt=0;attempt<600;++attempt){
+    report("ON","waiting for game params");
+    bool written=false;
+    const mod::Probe result=mod::wait_for([&]{
         AcquireSRWLockExclusive(&rate_lock);
         uintptr_t addresses[2]{};
+        mod::Probe probe=mod::Probe::waiting;
         if(find_effect_rates(addresses)){
             float original[2]{};
-            bool ok=write_both(addresses,configured_rate,original);
-            if(ok){rate_addresses[0]=addresses[0];rate_addresses[1]=addresses[1];}
-            ReleaseSRWLockExclusive(&rate_lock);
-            if(ok)log("Setting applied");
-            else log("Game data write failed");
-            return 0;
+            written=write_both(addresses,configured_rate,original);
+            if(written){rate_addresses[0]=addresses[0];rate_addresses[1]=addresses[1];}
+            probe=mod::Probe::found;
         }
         ReleaseSRWLockExclusive(&rate_lock);
-        Sleep(200);
-    }
-    log("Game data unavailable after startup wait");
+        return probe;
+    });
+    if(result!=mod::Probe::found)report("FAIL","FAILED: SpEffectParam rows 100620/100621 not available");
+    else if(!written)report("FAIL","FAILED: param write rejected");
+    else report("ON","worked: SpEffect 100620/100621 poise damage rate set");
     return 0;
 }
 DWORD WINAPI start(void*){
-    if(!mod::companion_path(self,L".ini",ini_path)||!logger.open(self))return 0;
-    log("Poise Damage Modifier 2.1 started");
+    if(!mod::companion_path(self,L".ini",ini_path)||!status.open(self,"Poise Damage Modifier v2.2"))return 0;
     double value=1;
     if(!mod::read_number(ini_path,L"PoiseDamage",L"Multiplier",L"1",0,100,value)){
-        log("Invalid Multiplier: expected a finite value from 0 to 100");return 0;
+        status.set("Poise damage","FAIL","Multiplier (invalid)","FAILED: expected 0 through 100");return 0;
     }
     configured_rate=static_cast<float>(value);
     if(!GetPrivateProfileIntW(L"PoiseDamage",L"Enabled",1,ini_path)){
-        log("Disabled; PARAM untouched");return 0;
+        status.set("Poise damage","OFF","Enabled=0","off");return 0;
     }
-    if(!supported_game()){
-        log("SoloParamRepository signature missing or ambiguous; PARAM untouched");return 0;
-    }
+    if(!supported_game()){report("FAIL","FAILED: game params not found");return 0;}
     HANDLE write_thread=CreateThread(nullptr,0,apply_at_launch,nullptr,0,nullptr);
     if(write_thread)CloseHandle(write_thread);
-    else log("Could not start PARAM initialization thread");
+    else report("FAIL","FAILED: could not start");
     HANDLE menu_thread=CreateThread(nullptr,0,connect_menu,nullptr,0,nullptr);
     if(menu_thread)CloseHandle(menu_thread);
-    else log("Could not start Mod Settings registration thread");
     return 0;
 }
 }

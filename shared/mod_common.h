@@ -1,6 +1,6 @@
 #pragma once
 // Shared helpers for the Elden Ring DLL mods: companion files (.ini/.log next
-// to the DLL), INI number parsing, a thread-safe log, checked in-process
+// to the DLL), INI number parsing, the feature status log, checked in-process
 // memory access, SoloParamRepository table lookup and the optional Mod
 // Settings Menu connection. Header-only. Author: Bloodaxis.
 #include <windows.h>
@@ -91,6 +91,63 @@ private:
     SRWLOCK lock_=SRWLOCK_INIT;
 };
 
+// Feature status log, in the layout Scaling Cap Remover uses:
+//   Damage Taken Multiplier v3.8 by Bloodaxis
+//     [ON  ] Hit damage            DamageTakenMultiplier=1.5          -> worked: hook installed
+// One line per feature (states ON, OFF, FAIL, SKIP); "->" says off, waiting,
+// worked or FAILED. set() replaces a feature's line or adds it, and the whole
+// file is rewritten, so the log always shows the current state. Only call it
+// on startup, menu changes and outcome changes, never per frame.
+class StatusLog {
+public:
+    static constexpr unsigned max_lines=32;
+    bool open(HMODULE module,const char* title) {
+        if (!companion_path(module,L".log",path_)) return false;
+        std::snprintf(title_,sizeof(title_),"%s by Bloodaxis",title);
+        write();
+        return true;
+    }
+    void set(const char* name,const char* state,const char* setting,const char* format,...) {
+        char detail[160];
+        va_list args; va_start(args,format); std::vsnprintf(detail,sizeof(detail),format,args); va_end(args);
+        AcquireSRWLockExclusive(&lock_);
+        unsigned i=0;
+        while (i<count_ && std::strcmp(lines_[i].name,name)) ++i;
+        if (i==count_ && count_<max_lines) ++count_;
+        if (i<count_) {
+            Line& line=lines_[i];
+            std::snprintf(line.name,sizeof(line.name),"%s",name);
+            std::snprintf(line.text,sizeof(line.text),"  [%-4s] %-21s %-34s -> %s",state,name,setting?setting:"",detail);
+        }
+        write_locked();
+        ReleaseSRWLockExclusive(&lock_);
+    }
+private:
+    struct Line { char name[48]; char text[288]; };
+    void write() { AcquireSRWLockExclusive(&lock_); write_locked(); ReleaseSRWLockExclusive(&lock_); }
+    void write_locked() {
+        if (!path_[0]) return;
+        if (FILE* file=_wfopen(path_,L"w")) {
+            std::fprintf(file,"%s\n",title_);
+            for (unsigned i=0;i<count_;++i) std::fprintf(file,"%s\n",lines_[i].text);
+            std::fclose(file);
+        }
+    }
+    wchar_t path_[path_capacity]{};
+    char title_[128]{};
+    Line lines_[max_lines]{};
+    unsigned count_=0;
+    SRWLOCK lock_=SRWLOCK_INIT;
+};
+// printf into a fixed buffer, for StatusLog setting texts.
+struct Text {
+    char s[96];
+    explicit Text(const char* format,...) {
+        va_list args; va_start(args,format); std::vsnprintf(s,sizeof(s),format,args); va_end(args);
+    }
+    operator const char*() const { return s; }
+};
+
 // Checked in-process reads/writes, for pointers that may be stale (outside
 // the game's own callbacks). A bad address fails instead of crashing.
 inline bool read_bytes(uintptr_t address,void* out,size_t size) {
@@ -166,6 +223,19 @@ inline uintptr_t param_row(const ParamTable& table,uint32_t id) {
         }
     }
     HeapFree(GetProcessHeap(),0,records);
+    return result;
+}
+
+// Calls probe() (returning Probe) until it is not waiting, at most attempts
+// times interval_ms apart (default: up to 2 minutes while the game loads its
+// params). Returns the last result: waiting means it timed out.
+template<class F> Probe wait_for(F probe,unsigned attempts=600,DWORD interval_ms=200) {
+    Probe result=Probe::waiting;
+    for (unsigned attempt=0;attempt<attempts;++attempt) {
+        result=probe();
+        if (result!=Probe::waiting) return result;
+        if (attempt+1<attempts) Sleep(interval_ms);
+    }
     return result;
 }
 
